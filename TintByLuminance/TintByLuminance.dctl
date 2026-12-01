@@ -3,6 +3,11 @@
  * Copyright 2023 Alberto Griggio <alberto.griggio@gmail.com>
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
+ * Modification notice (2026-12-01): Ported the ART CTL to Resolve DCTL
+ * with working-space conversions and a zero-strength identity bypass.
+ * Modification notice (2026-12-02): Moved UI parameter access into
+ * the Resolve transform entry point.
+ *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
@@ -226,8 +231,18 @@ __DEVICE__ float2 hue_strength_to_uv(float hue, float strength)
     return make_float2(scale * _sinf(angle), scale * _cosf(angle));
 }
 
-__DEVICE__ float3 tint_by_luminance(float3 rgb)
+__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y,
+                            float p_R, float p_G, float p_B)
 {
+    float3 rgb = make_float3(p_R, p_G, p_B);
+    // Deliberate exact-identity bypass, including for encoded inputs.
+    if (blacks_strength == 0.0f && shadows_strength == 0.0f &&
+        midtones_strength == 0.0f && highlights_strength == 0.0f &&
+        whites_strength == 0.0f)
+        return rgb;
+
+    rgb = to_rec2020(rgb, working_space);
+
     // Pivot changes only the weights, so evaluate it before the first clamp.
     float gain = 1.0f / _powf(2.0f, -pivot);
     float y = art_luminance(make_float3(rgb.x * gain, rgb.y * gain, rgb.z * gain));
@@ -258,18 +273,5 @@ __DEVICE__ float3 tint_by_luminance(float3 rgb)
     float3 luv = art_rgb_to_luv(rgb);
     luv.y += (u / w_sum) * luv.x;
     luv.z += (v / w_sum) * luv.x;
-    return art_luv_to_rgb(luv);
-}
-
-__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y,
-                            float p_R, float p_G, float p_B)
-{
-    float3 rgb = make_float3(p_R, p_G, p_B);
-    // Deliberate exact-identity bypass, including for encoded inputs.
-    if (blacks_strength == 0.0f && shadows_strength == 0.0f &&
-        midtones_strength == 0.0f && highlights_strength == 0.0f &&
-        whites_strength == 0.0f)
-        return rgb;
-
-    return from_rec2020(tint_by_luminance(to_rec2020(rgb, working_space)), working_space);
+    return from_rec2020(art_luv_to_rgb(luv), working_space);
 }
