@@ -5,6 +5,8 @@ colour space of the node input and returns RGB in that same space.
 
 ## Install and use
 
+[Download TintByLuminance.dctl](../TintByLuminance.dctl?raw=true)
+
 1. In Resolve Studio, open **Project Settings → Color Management → Lookup Tables → Open LUT Folder**.
 2. Copy `TintByLuminance.dctl` there and click **Update Lists**. Restart Resolve if the file does not appear.
 3. On the Color page, add the **DCTL** effect to a node and select **TintByLuminance**.
@@ -84,15 +86,15 @@ rounding residual.
 ## Numerical validation
 
 Run the standalone validator with Python 3.10+, NumPy and a C++17 compiler
-(`CXX` may override the compiler). Run both commands below from the
-`TintByLuminance/` directory. A CPU shim compiles the DCTL body with
+(`CXX` may override the compiler). Run both validation commands below from the
+repository root. A CPU shim compiles the DCTL body with
 float32 vectors and scalar math. An independent float64 reference folds the
 Gaussian bands and solves the luminance-conserving RGB delta algebraically.
 Colour conversion is checked independently by deriving the RGB-to-XYZ matrices
 from published primaries and applying the Bradford transform explicitly.
 
 ```sh
-python3 validate.py
+python3 tests/validate_tint_by_luminance.py
 ```
 
 For direct comparison with the unmodified `tinteq.ctl` and `_artlib.ctl`, use
@@ -107,7 +109,7 @@ validator checks both CTL source hashes before loading `ART_main`.
 ```sh
 git clone https://github.com/artraweditor/ART-ctlscripts.git /tmp/ART-ctlscripts
 git -C /tmp/ART-ctlscripts checkout 8f4a7850ff5a039820ec8df3a84e99693234f17f
-python3 validate.py --ctl-prefix /path/to/ctl-prefix --art-scripts /tmp/ART-ctlscripts
+python3 tests/validate_tint_by_luminance.py --ctl-prefix /path/to/ctl-prefix --art-scripts /tmp/ART-ctlscripts
 ```
 
 Both CPU validation modes passed on Linux with GCC 14.2 and NumPy 2.3.5.
@@ -162,12 +164,9 @@ units. The encode errors were `1.192e−7 / 1.845e−8` for DWG and
 
 ### Resolve and GPU verification
 
-Resolve compilation and GPU execution remain untested. First load the effect
-on macOS/Metal and confirm the dropdown and slider order. Use a float HDR
-ramp and signed colour patches to compare the node against the reference
-with zero strengths, then with opposing tints and both pivot extremes.
-Repeat the compilation and image comparison on CUDA and OpenCL where those
-backends are available.
+Manual testing in DaVinci Resolve on macOS with Metal confirmed compilation
+and functional operation after placing the entire `transform()` signature
+on one line. CUDA and OpenCL runtime verification remains outstanding.
 
 ## Sources and licence
 

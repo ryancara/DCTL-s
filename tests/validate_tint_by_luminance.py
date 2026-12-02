@@ -149,7 +149,8 @@ def build_library(folder, name, source, *flags):
 
 
 def dctl_runner(folder):
-    source = Path(__file__).with_name("TintByLuminance.dctl").read_text(encoding="utf-8")
+    dctl = Path(__file__).resolve().parents[1] / "TintByLuminance.dctl"
+    source = dctl.read_text(encoding="utf-8")
     combo = re.search(
         r"^DEFINE_UI_PARAMS\(working_space, Colour Space, DCTLUI_COMBO_BOX, 0, "
         r"\{([^}]+)\}, \{([^}]+)\}\)$",

@@ -7,6 +7,8 @@
  * with working-space conversions and a zero-strength identity bypass.
  * Modification notice (2026-12-02): Moved UI parameter access into
  * the Resolve transform entry point.
+ * Modification notice (2026-12-02): Put the transform signature on
+ * one line for Resolve compilation on macOS/Metal.
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -40,7 +42,7 @@ DEFINE_UI_PARAMS(pivot, Pivot, DCTLUI_SLIDER_FLOAT, 0.0, -4.0, 4.0, 0.05)
 // Colour-space conversions. Each matrix pair is precomposed in double
 // precision as inverse(Rec.2020->XYZ) * Bradford * (source RGB->XYZ)
 // and its inverse. AP1 D60 and ProPhoto D50 adapt to Rec.2020 D65.
-// See README.md for the matrix and transfer function sources.
+// See docs/TintByLuminance.md for the matrix and transfer function sources.
 
 __DEVICE__ float3 dwg_to_rec2020(float3 rgb)
 {
@@ -231,8 +233,7 @@ __DEVICE__ float2 hue_strength_to_uv(float hue, float strength)
     return make_float2(scale * _sinf(angle), scale * _cosf(angle));
 }
 
-__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y,
-                            float p_R, float p_G, float p_B)
+__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B)
 {
     float3 rgb = make_float3(p_R, p_G, p_B);
     // Deliberate exact-identity bypass, including for encoded inputs.
