@@ -1,0 +1,278 @@
+/*
+ * Tint by Luminance, ported from ART's tinteq.ctl and _artlib.ctl.
+ * Copyright 2023 Alberto Griggio <alberto.griggio@gmail.com>
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Modification notice (2026-12-01): Ported the ART CTL to Resolve DCTL
+ * with working-space conversions and a zero-strength identity bypass.
+ * Modification notice (2026-12-02): Moved UI parameter access into
+ * the Resolve transform entry point.
+ * Modification notice (2026-12-02): Put the transform signature on
+ * one line for Resolve compilation on macOS/Metal.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * ART-ctlscripts revision 8f4a7850ff5a039820ec8df3a84e99693234f17f.
+ */
+
+DEFINE_UI_PARAMS(working_space, Colour Space, DCTLUI_COMBO_BOX, 0, {DWG_INTERMEDIATE, DWG_LINEAR, REC2020_LINEAR, AP1_ACESCCT, AP1_LINEAR, PROPHOTO_LINEAR, REC709_LINEAR}, {DaVinci Wide Gamut / Intermediate, DaVinci Wide Gamut / Linear, Rec.2020 / Linear, ACES AP1 / ACEScct, ACES AP1 / Linear, ProPhoto RGB / Linear, Rec.709 / Linear})
+DEFINE_UI_PARAMS(blacks_hue, Blacks Hue, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 360.0, 0.1)
+DEFINE_UI_PARAMS(blacks_strength, Blacks Strength, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 1.0, 0.01)
+DEFINE_UI_PARAMS(shadows_hue, Shadows Hue, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 360.0, 0.1)
+DEFINE_UI_PARAMS(shadows_strength, Shadows Strength, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 1.0, 0.01)
+DEFINE_UI_PARAMS(midtones_hue, Midtones Hue, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 360.0, 0.1)
+DEFINE_UI_PARAMS(midtones_strength, Midtones Strength, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 1.0, 0.01)
+DEFINE_UI_PARAMS(highlights_hue, Highlights Hue, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 360.0, 0.1)
+DEFINE_UI_PARAMS(highlights_strength, Highlights Strength, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 1.0, 0.01)
+DEFINE_UI_PARAMS(whites_hue, Whites Hue, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 360.0, 0.1)
+DEFINE_UI_PARAMS(whites_strength, Whites Strength, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 1.0, 0.01)
+DEFINE_UI_PARAMS(pivot, Pivot, DCTLUI_SLIDER_FLOAT, 0.0, -4.0, 4.0, 0.05)
+
+// Colour-space conversions. Each matrix pair is precomposed in double
+// precision as inverse(Rec.2020->XYZ) * Bradford * (source RGB->XYZ)
+// and its inverse. AP1 D60 and ProPhoto D50 adapt to Rec.2020 D65.
+// See docs/TintByLuminance.md for the matrix and transfer function sources.
+
+__DEVICE__ float3 dwg_to_rec2020(float3 rgb)
+{
+    return make_float3(
+        1.13030217731f * rgb.x - 0.02039284413f * rgb.y - 0.10990932793f * rgb.z,
+        -0.02554705711f * rgb.x + 1.31084932081f * rgb.y - 0.28530226568f * rgb.z,
+        -0.09259860409f * rgb.x - 0.16465302631f * rgb.y + 1.25725162973f * rgb.z
+    );
+}
+
+__DEVICE__ float3 rec2020_to_dwg(float3 rgb)
+{
+    return make_float3(
+        0.89211212364f * rgb.x + 0.02436917037f * rgb.y + 0.08351870141f * rgb.z,
+        0.03261660166f * rgb.x + 0.78613751576f * rgb.y + 0.18124588408f * rgb.z,
+        0.06997704949f * rgb.x + 0.10474949414f * rgb.y + 0.82527345676f * rgb.z
+    );
+}
+
+__DEVICE__ float3 ap1_to_rec2020(float3 rgb)
+{
+    return make_float3(
+        1.02582474765f * rgb.x - 0.02005319075f * rgb.y - 0.00577155683f * rgb.z,
+        -0.00223436948f * rgb.x + 1.00458650184f * rgb.y - 0.00235213238f * rgb.z,
+        -0.00501335148f * rgb.x - 0.02529007184f * rgb.y + 1.03030342327f * rgb.z
+    );
+}
+
+__DEVICE__ float3 rec2020_to_ap1(float3 rgb)
+{
+    return make_float3(
+        0.97489497794f * rgb.x + 0.01959910856f * rgb.y + 0.00550591344f * rgb.z,
+        0.00217956276f * rgb.x + 0.99553546894f * rgb.y + 0.00228496832f * rgb.z,
+        0.00479723969f * rgb.x + 0.02453201666f * rgb.y + 0.97067074369f * rgb.z
+    );
+}
+
+__DEVICE__ float3 prophoto_to_rec2020(float3 rgb)
+{
+    return make_float3(
+        1.20065932952f * rgb.x - 0.05756805370f * rgb.y - 0.14309127582f * rgb.z,
+        -0.06994154956f * rgb.x + 1.08061789760f * rgb.y - 0.01067634804f * rgb.z,
+        0.00554147334f * rgb.x - 0.04078219299f * rgb.y + 1.03524071964f * rgb.z
+    );
+}
+
+__DEVICE__ float3 rec2020_to_prophoto(float3 rgb)
+{
+    return make_float3(
+        0.83518733313f * rgb.x + 0.04886884859f * rgb.y + 0.11594381828f * rgb.z,
+        0.05403324520f * rgb.x + 0.92891840857f * rgb.y + 0.01704834623f * rgb.z,
+        -0.00234203897f * rgb.x + 0.03633215316f * rgb.y + 0.96600988581f * rgb.z
+    );
+}
+
+__DEVICE__ float3 rec709_to_rec2020(float3 rgb)
+{
+    return make_float3(
+        0.62740389593f * rgb.x + 0.32928303838f * rgb.y + 0.04331306569f * rgb.z,
+        0.06909728936f * rgb.x + 0.91954039508f * rgb.y + 0.01136231557f * rgb.z,
+        0.01639143888f * rgb.x + 0.08801330788f * rgb.y + 0.89559525325f * rgb.z
+    );
+}
+
+__DEVICE__ float3 rec2020_to_rec709(float3 rgb)
+{
+    return make_float3(
+        1.66049100211f * rgb.x - 0.58764113879f * rgb.y - 0.07284986332f * rgb.z,
+        -0.12455047452f * rgb.x + 1.13289989713f * rgb.y - 0.00834942260f * rgb.z,
+        -0.01815076335f * rgb.x - 0.10057889801f * rgb.y + 1.11872966136f * rgb.z
+    );
+}
+
+__DEVICE__ float intermediate_to_linear(float x)
+{
+    if (x <= 0.02740668f)
+        return x / 10.44426855f;
+    return _exp2f(x / 0.07329248f - 7.0f) - 0.0075f;
+}
+
+__DEVICE__ float linear_to_intermediate(float x)
+{
+    if (x <= 0.00262409f)
+        return x * 10.44426855f;
+    return (_log2f(x + 0.0075f) + 7.0f) * 0.07329248f;
+}
+
+__DEVICE__ float acescct_to_linear(float x)
+{
+    if (x <= 0.155251141552511f)
+        return (x - 0.0729055341958355f) / 10.5402377416545f;
+    return _exp2f(x * 17.52f - 9.72f);
+}
+
+__DEVICE__ float linear_to_acescct(float x)
+{
+    if (x <= 0.0078125f)
+        return 10.5402377416545f * x + 0.0729055341958355f;
+    return (_log2f(x) + 9.72f) / 17.52f;
+}
+
+__DEVICE__ float3 to_rec2020(float3 rgb, int space)
+{
+    switch (space) {
+    case DWG_INTERMEDIATE:
+        rgb = make_float3(intermediate_to_linear(rgb.x),
+                          intermediate_to_linear(rgb.y),
+                          intermediate_to_linear(rgb.z));
+        return dwg_to_rec2020(rgb);
+    case DWG_LINEAR:
+        return dwg_to_rec2020(rgb);
+    case AP1_ACESCCT:
+        rgb = make_float3(acescct_to_linear(rgb.x),
+                          acescct_to_linear(rgb.y),
+                          acescct_to_linear(rgb.z));
+        return ap1_to_rec2020(rgb);
+    case AP1_LINEAR:
+        return ap1_to_rec2020(rgb);
+    case PROPHOTO_LINEAR:
+        return prophoto_to_rec2020(rgb);
+    case REC709_LINEAR:
+        return rec709_to_rec2020(rgb);
+    default: // Linear Rec.2020 is already in the processing domain.
+        return rgb;
+    }
+}
+
+__DEVICE__ float3 from_rec2020(float3 rgb, int space)
+{
+    switch (space) {
+    case DWG_INTERMEDIATE:
+        rgb = rec2020_to_dwg(rgb);
+        return make_float3(linear_to_intermediate(rgb.x),
+                           linear_to_intermediate(rgb.y),
+                           linear_to_intermediate(rgb.z));
+    case DWG_LINEAR:
+        return rec2020_to_dwg(rgb);
+    case AP1_ACESCCT:
+        rgb = rec2020_to_ap1(rgb);
+        return make_float3(linear_to_acescct(rgb.x),
+                           linear_to_acescct(rgb.y),
+                           linear_to_acescct(rgb.z));
+    case AP1_LINEAR:
+        return rec2020_to_ap1(rgb);
+    case PROPHOTO_LINEAR:
+        return rec2020_to_prophoto(rgb);
+    case REC709_LINEAR:
+        return rec2020_to_rec709(rgb);
+    default:
+        return rgb;
+    }
+}
+
+// ART's Luv is a linear opponent transform keyed to the exact luminance
+// row of ART's D50-adapted Rec.2020 matrix. L stays signed and unclamped
+// for the creative adjustment. Only the tonal-band lookup clamps luminance.
+__DEVICE__ float art_luminance(float3 rgb)
+{
+    return rgb.x * 0.2790177f + rgb.y * 0.6753402f + rgb.z * 0.0456377f;
+}
+
+__DEVICE__ float3 art_rgb_to_luv(float3 rgb)
+{
+    float l = art_luminance(rgb);
+    return make_float3(l, l - rgb.z, rgb.x - l);
+}
+
+__DEVICE__ float3 art_luv_to_rgb(float3 luv)
+{
+    float r = luv.z + luv.x;
+    float b = luv.x - luv.y;
+    float g = (luv.x - r * 0.2790177f - b * 0.0456377f) / 0.6753402f;
+    return make_float3(r, g, b);
+}
+
+__DEVICE__ float art_clamp(float x, float lo, float hi)
+{
+    // _artlib's clamp returns zero for NaN before applying the bounds.
+    if (x != x)
+        return 0.0f;
+    return _fmaxf(_fminf(x, hi), lo);
+}
+
+__DEVICE__ float2 hue_strength_to_uv(float hue, float strength)
+{
+    float angle = hue / 180.0f * 3.14159265358979323846f;
+    float scale = strength * 1.5f;
+    return make_float2(scale * _sinf(angle), scale * _cosf(angle));
+}
+
+__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B)
+{
+    float3 rgb = make_float3(p_R, p_G, p_B);
+    // Deliberate exact-identity bypass, including for encoded inputs.
+    if (blacks_strength == 0.0f && shadows_strength == 0.0f &&
+        midtones_strength == 0.0f && highlights_strength == 0.0f &&
+        whites_strength == 0.0f)
+        return rgb;
+
+    rgb = to_rec2020(rgb, working_space);
+
+    // Pivot changes only the weights, so evaluate it before the first clamp.
+    float gain = 1.0f / _powf(2.0f, -pivot);
+    float y = art_luminance(make_float3(rgb.x * gain, rgb.y * gain, rgb.z * gain));
+    // _artlib computes log2 as log(y) / log(2).
+    float luma = art_clamp(_logf(art_clamp(y, 1e-5f, 32.0f)) / 0.6931471805599453f,
+                           -14.0f, 4.0f);
+    float2 bands[5];
+    bands[0] = hue_strength_to_uv(blacks_hue, blacks_strength);
+    bands[1] = hue_strength_to_uv(shadows_hue, shadows_strength);
+    bands[2] = hue_strength_to_uv(midtones_hue, midtones_strength);
+    bands[3] = hue_strength_to_uv(highlights_hue, highlights_strength);
+    bands[4] = hue_strength_to_uv(whites_hue, whites_strength);
+
+    float u = 0.0f;
+    float v = 0.0f;
+    for (int i = 0; i < 12; ++i) {
+        // Centres -16..6 in two-stop steps. The ends repeat Blacks/Whites.
+        float center = -16.0f + 2.0f * (float)i;
+        int band = i < 5 ? 0 : (i < 8 ? i - 4 : 4);
+        float d = luma - center;
+        float weight = _expf(-(d * d) / 4.0f); // Gaussian variance = 2.
+        u += weight * bands[band].x;
+        v += weight * bands[band].y;
+    }
+
+    // Sum of the same 12 Gaussians at log2(Y) = 0, fixed as in tinteq.ctl.
+    float w_sum = 1.772637128830f;
+    float3 luv = art_rgb_to_luv(rgb);
+    luv.y += (u / w_sum) * luv.x;
+    luv.z += (v / w_sum) * luv.x;
+    return from_rec2020(art_luv_to_rgb(luv), working_space);
+}
