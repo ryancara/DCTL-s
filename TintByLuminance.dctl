@@ -11,6 +11,8 @@
  * one line for Resolve compilation on macOS/Metal.
  * Modification notice (2026-12-06): Added neutral protection and
  * adjustable Gaussian width with normalised tonal weights.
+ * Modification notice (2026-12-07): Simplified neutral protection
+ * scaling and Gaussian width initialisation.
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -277,9 +279,7 @@ __DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p
     float u = 0.0f;
     float v = 0.0f;
     bool adjust_width = smoothing != 1.0f;
-    float width_denom = 4.0f;
-    if (adjust_width)
-        width_denom = 4.0f * smoothing * smoothing;
+    float width_denom = 4.0f * smoothing * smoothing;
     float original_sum = 0.0f;
     float adjusted_sum = 0.0f;
     for (int i = 0; i < 12; ++i) {
@@ -303,10 +303,8 @@ __DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p
         u *= normalise;
         v *= normalise;
     }
-    if (protect_neutrals > 0.0f) {
-        u *= tint_scale;
-        v *= tint_scale;
-    }
+    u *= tint_scale;
+    v *= tint_scale;
 
     // Sum of the same 12 Gaussians at log2(Y) = 0, fixed as in tinteq.ctl.
     float w_sum = 1.772637128830f;

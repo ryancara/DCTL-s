@@ -33,8 +33,7 @@ values. Pivot leaves the luminance used for the chromatic adjustment unscaled.
 
 **Protect Neutrals** (0–1, step 0.01, default 0) reduces tint on neutral and
 near-neutral colours. **Smoothing** (0.5–2.5, step 0.05, default 1) controls
-how strongly adjacent tonal bands overlap. With both controls at their
-defaults, the effect preserves the v1.0 ART port’s output.
+how strongly adjacent tonal bands overlap.
 
 ## Processing domain
 
@@ -80,6 +79,12 @@ both opponent adjustments, preserving tint direction and ART luminance.
 At full protection, a zero mask passes the original RGB through exactly.
 At zero protection the mask is bypassed.
 
+Relative chroma is sensitive to chromatic noise, particularly in
+underexposed images where noise can make up a large share of the channel
+values. Strong neutral protection can therefore produce uneven tint
+influence in noisy shadows. Practical photographic testing will determine
+whether the behaviour needs refinement.
+
 ### Tonal smoothing
 
 For distance `d` from a Gaussian centre, Smoothing `s` changes the weight
@@ -89,10 +94,13 @@ evaluated per pixel using the existing centres, clamps and pivot.
 
 At each pixel, the modified weights are scaled by
 `sum(original weights) / sum(modified weights)` before the fixed ART
-denominator is applied. The new widths redistribute the original total
-weight among bands. If all five bands share a hue and strength, the
-result is invariant to smoothing apart from float rounding. At 1 the
-original calculation and accumulation order are retained.
+denominator is applied. This preserves the combined Gaussian weighting at
+each luminance. Individual band peaks change with width. Narrower
+smoothing concentrates a band's influence and raises its peak strength.
+Broader smoothing distributes its influence across a wider luminance
+range and lowers its peak strength. If all five bands share a hue and
+strength, the result is invariant to smoothing within floating-point
+rounding. At 1 the original calculation and accumulation order are retained.
 
 ### Colour-space conversions
 
@@ -126,8 +134,8 @@ Run the validator from the repository root in a Git checkout with Python
 loads the pinned v1.0.0 DCTL from merge commit
 `29faf6d7904624e967ab932fa6acb80d750154e8` for the bitwise regression
 check. Fetch that commit if using a shallow checkout. A CPU shim compiles
-both DCTL bodies with
-float32 vectors and scalar math. An independent float64 reference folds the
+both DCTL bodies with strict float32 arithmetic and FMA contraction disabled.
+An independent float64 reference folds the
 Gaussian bands and solves the luminance-conserving RGB delta algebraically.
 Colour conversion is checked independently by deriving the RGB-to-XYZ matrices
 from published primaries and applying the Bradford transform explicitly.
@@ -157,8 +165,9 @@ overlapping bands, opposing hues, 0° through 360°, strengths from 0 to 1,
 and pivots from −4 to +4. Samples include neutral exposures from 2⁻²⁴ to
 2⁸, saturated and mixed patches, signed values, absolute black and HDR.
 Separate conversion tests cover the log toes and neutral values through
-131,072. All 526 samples at all 167 settings matched v1.0 bit for bit in
-each working space with the two new controls at their defaults.
+131,072. Under strict float32 CPU arithmetic, all 526 samples at all 167
+settings matched v1.0 bit for bit in each working space with the two new
+controls at their defaults.
 Zero-strength identity remained bit-exact in all seven modes across
 sampled protection and smoothing values, including their extrema.
 
@@ -229,11 +238,26 @@ The combined ACEScct case had the largest absolute error across the seven
 modes. The comparison is in linear units, where errors in HDR log code
 values are magnified on decoding.
 
+### CPU precision and compiler settings
+
+Under strict float32 arithmetic, the simplified code matched the reviewed
+revision `219e6887e251fe3f94f484cb196d35c0d58c9545` bit for bit across all
+6,281,457 component comparisons in the analytical and extension checks.
+
+The independent comparison with v1.0 observed rounding-level differences
+under fast math and FMA, comparable to the original port's own
+strict-versus-fast-math differences. In a separate GCC 14.2 x86-64 build
+of the simplified and reviewed revisions with `-ffast-math`,
+`-ffp-contract=fast`, `-mavx2` and `-mfma`, 10,954 components differed
+with non-default extension settings. The maximum absolute difference was
+`6.104e−5`, and the mean over all components was `2.057e−9`. The default
+extension settings matched bit for bit in that build.
+
 ### Resolve and GPU verification
 
 Manual Resolve testing on macOS/Metal confirmed compilation and functional
-operation for v1.0.0. The new controls have passed CPU validation. Resolve
-compilation and functional testing of this revision remain open. In Resolve,
+operation for v1.0.0. The v1.1 controls have passed CPU validation. Resolve
+compilation and GPU execution for v1.1 remain untested. In Resolve,
 check the two sliders and their defaults, then try a neutral ramp and a
 chromatic exposure ramp with opposing neighbouring tints at the smoothing
 extrema. CUDA and OpenCL runtime verification remains outstanding.
