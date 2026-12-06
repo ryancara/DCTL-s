@@ -9,6 +9,8 @@
  * the Resolve transform entry point.
  * Modification notice (2026-12-02): Put the transform signature on
  * one line for Resolve compilation on macOS/Metal.
+ * Modification notice (2026-12-06): Added neutral protection and
+ * adjustable Gaussian width with normalised tonal weights.
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -38,6 +40,8 @@ DEFINE_UI_PARAMS(highlights_strength, Highlights Strength, DCTLUI_SLIDER_FLOAT, 
 DEFINE_UI_PARAMS(whites_hue, Whites Hue, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 360.0, 0.1)
 DEFINE_UI_PARAMS(whites_strength, Whites Strength, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 1.0, 0.01)
 DEFINE_UI_PARAMS(pivot, Pivot, DCTLUI_SLIDER_FLOAT, 0.0, -4.0, 4.0, 0.05)
+DEFINE_UI_PARAMS(protect_neutrals, Protect Neutrals, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 1.0, 0.01)
+DEFINE_UI_PARAMS(smoothing, Smoothing, DCTLUI_SLIDER_FLOAT, 1.0, 0.5, 2.5, 0.05)
 
 // Colour-space conversions. Each matrix pair is precomposed in double
 // precision as inverse(Rec.2020->XYZ) * Bradford * (source RGB->XYZ)
@@ -235,14 +239,27 @@ __DEVICE__ float2 hue_strength_to_uv(float hue, float strength)
 
 __DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B)
 {
-    float3 rgb = make_float3(p_R, p_G, p_B);
+    float3 input = make_float3(p_R, p_G, p_B);
     // Deliberate exact-identity bypass, including for encoded inputs.
     if (blacks_strength == 0.0f && shadows_strength == 0.0f &&
         midtones_strength == 0.0f && highlights_strength == 0.0f &&
         whites_strength == 0.0f)
-        return rgb;
+        return input;
 
-    rgb = to_rec2020(rgb, working_space);
+    float3 rgb = to_rec2020(input, working_space);
+    float tint_scale = 1.0f;
+    if (protect_neutrals > 0.0f) {
+        float high = _fmaxf(rgb.x, _fmaxf(rgb.y, rgb.z));
+        float low = _fminf(rgb.x, _fminf(rgb.y, rgb.z));
+        float magnitude = _fmaxf(high, -low);
+        // Normalise before subtracting to keep the range bounded for signed HDR.
+        float chroma = magnitude > 0.0f ? high / magnitude - low / magnitude : 0.0f;
+        float t = _fminf(chroma / 0.2f, 1.0f);
+        float mask = t * t * (3.0f - 2.0f * t);
+        tint_scale = 1.0f - protect_neutrals * (1.0f - mask);
+        if (tint_scale == 0.0f)
+            return input;
+    }
 
     // Pivot changes only the weights, so evaluate it before the first clamp.
     float gain = 1.0f / _powf(2.0f, -pivot);
@@ -259,14 +276,36 @@ __DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p
 
     float u = 0.0f;
     float v = 0.0f;
+    bool adjust_width = smoothing != 1.0f;
+    float width_denom = 4.0f;
+    if (adjust_width)
+        width_denom = 4.0f * smoothing * smoothing;
+    float original_sum = 0.0f;
+    float adjusted_sum = 0.0f;
     for (int i = 0; i < 12; ++i) {
         // Centres -16..6 in two-stop steps. The ends repeat Blacks/Whites.
         float center = -16.0f + 2.0f * (float)i;
         int band = i < 5 ? 0 : (i < 8 ? i - 4 : 4);
         float d = luma - center;
         float weight = _expf(-(d * d) / 4.0f); // Gaussian variance = 2.
+        if (adjust_width) {
+            original_sum += weight;
+            weight = _expf(-(d * d) / width_denom);
+            adjusted_sum += weight;
+        }
         u += weight * bands[band].x;
         v += weight * bands[band].y;
+    }
+
+    // Rescale the weighted sums before the fixed ART denominator.
+    if (adjust_width) {
+        float normalise = original_sum / adjusted_sum;
+        u *= normalise;
+        v *= normalise;
+    }
+    if (protect_neutrals > 0.0f) {
+        u *= tint_scale;
+        v *= tint_scale;
     }
 
     // Sum of the same 12 Gaussians at log2(Y) = 0, fixed as in tinteq.ctl.

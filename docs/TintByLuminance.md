@@ -31,6 +31,11 @@ from −4 to +4 stops in 0.05-stop steps and defaults to zero. Positive pivot ra
 the luminance used to look up weights and shifts the bands toward darker input
 values. Pivot leaves the luminance used for the chromatic adjustment unscaled.
 
+**Protect Neutrals** (0–1, step 0.01, default 0) reduces tint on neutral and
+near-neutral colours. **Smoothing** (0.5–2.5, step 0.05, default 1) controls
+how strongly adjacent tonal bands overlap. With both controls at their
+defaults, the effect preserves the v1.0 ART port’s output.
+
 ## Processing domain
 
 ART’s `@ART-colorspace: "rec2020"` selects its linear `Rec2020` working profile.
@@ -59,6 +64,36 @@ Gaussians at zero stops. Hue and strength map to
 chromatic change is multiplied by the original, signed `L`. RGB remains
 unclipped, and the transform applies no rendering or gamut mapping.
 
+### Protect Neutrals
+
+Relative chroma is `(max(R,G,B) − min(R,G,B)) / max(|R|,|G|,|B|)` in
+the untinted linear Rec.2020 pixel. Using the maximum absolute channel
+value keeps the metric exposure-independent and meaningful for signed
+RGB. Black has zero relative chroma.
+
+The mask is a cubic smoothstep from zero chroma to 0.2. A channel spread
+of at least 20% of the largest channel magnitude keeps the full tint. The
+transition targets low-chroma colours and eases into the full tint at
+the threshold. Protect Neutrals blends the mask with full tint using
+`(1 − protection) + protection × mask`. The same scalar multiplies
+both opponent adjustments, preserving tint direction and ART luminance.
+At full protection, a zero mask passes the original RGB through exactly.
+At zero protection the mask is bypassed.
+
+### Tonal smoothing
+
+For distance `d` from a Gaussian centre, Smoothing `s` changes the weight
+from `exp(−d² / 4)` to `exp(−d² / (4 × s²))`. Below 1 the bands become
+narrower. Above 1 they overlap over more exposure stops. Smoothing is
+evaluated per pixel using the existing centres, clamps and pivot.
+
+At each pixel, the modified weights are scaled by
+`sum(original weights) / sum(modified weights)` before the fixed ART
+denominator is applied. The new widths redistribute the original total
+weight among bands. If all five bands share a hue and strength, the
+result is invariant to smoothing apart from float rounding. At 1 the
+original calculation and accumulation order are retained.
+
 ### Colour-space conversions
 
 Inputs with a transfer function are decoded to linear light. Precomputed
@@ -79,15 +114,19 @@ Both log modes retain the linear toe for negative values.
 ### Exact identity
 
 When all five strengths are zero, the DCTL returns the input RGB directly, in
-any selected space and at any hue or pivot setting. Raw CTL still evaluates
+any selected space and at any hue, pivot, protection or smoothing setting.
+Raw CTL still evaluates
 its forward and inverse opponent transforms, which can leave a small
 rounding residual.
 
 ## Numerical validation
 
-Run the standalone validator with Python 3.10+, NumPy and a C++17 compiler
-(`CXX` may override the compiler). Run both validation commands below from the
-repository root. A CPU shim compiles the DCTL body with
+Run the validator from the repository root in a Git checkout with Python
+3.10+, NumPy and a C++17 compiler (`CXX` may override the compiler). It
+loads the pinned v1.0.0 DCTL from merge commit
+`29faf6d7904624e967ab932fa6acb80d750154e8` for the bitwise regression
+check. Fetch that commit if using a shallow checkout. A CPU shim compiles
+both DCTL bodies with
 float32 vectors and scalar math. An independent float64 reference folds the
 Gaussian bands and solves the luminance-conserving RGB delta algebraically.
 Colour conversion is checked independently by deriving the RGB-to-XYZ matrices
@@ -118,8 +157,10 @@ overlapping bands, opposing hues, 0° through 360°, strengths from 0 to 1,
 and pivots from −4 to +4. Samples include neutral exposures from 2⁻²⁴ to
 2⁸, saturated and mixed patches, signed values, absolute black and HDR.
 Separate conversion tests cover the log toes and neutral values through
-131,072. Bit-exact identity passed in every space at default settings and
-with nonzero hues and pivot.
+131,072. All 526 samples at all 167 settings matched v1.0 bit for bit in
+each working space with the two new controls at their defaults.
+Zero-strength identity remained bit-exact in all seven modes across
+sampled protection and smoothing values, including their extrema.
 
 Absolute per-channel errors for the linear Rec.2020 creative transform.
 
@@ -162,11 +203,40 @@ The separate transfer-edge tests through 131,072 yielded decode errors of
 units. The encode errors were `1.192e−7 / 1.845e−8` for DWG and
 `1.192e−7 / 1.703e−8` for ACEScct in code values.
 
+### Extension validation
+
+Protection passed full-neutral identity in all seven modes. The independent
+reference checked hue and luminance preservation, signed exposure invariance,
+and monotonic response across the chroma threshold and protection range.
+Smoothing was checked at six widths and three pivot values against a
+2,401-sample exposure sweep. The sweep covers both luminance clamp boundaries,
+isolated bands and opposing neighbouring hues. Equal bands retained the
+original combined response within float32 rounding. A separate chart tested
+both controls together on near-neutral, saturated, black, signed and HDR
+pixels across all seven working modes.
+
+| Extension check | Maximum absolute error | Mean absolute error |
+| --- | ---: | ---: |
+| Protection chroma ramp vs reference, RGB | 6.259e−5 | 2.766e−6 |
+| Protection luminance residual | 3.070e−5 | 1.736e−6 |
+| Smoothing exposure sweep vs reference, RGB | 4.528e−5 | 4.133e−7 |
+| Equal bands vs original weighting, RGB | 4.209e−5 | 5.359e−7 |
+| Smoothing luminance residual | 1.737e−5 | 2.798e−7 |
+| Combined controls in linear Rec.2020 | 6.361e−5 | 4.030e−7 |
+| Combined controls in AP1 / ACEScct, decoded to linear Rec.2020 | 1.407e−3 | 3.828e−6 |
+
+The combined ACEScct case had the largest absolute error across the seven
+modes. The comparison is in linear units, where errors in HDR log code
+values are magnified on decoding.
+
 ### Resolve and GPU verification
 
-Manual testing in DaVinci Resolve on macOS with Metal confirmed compilation
-and functional operation after placing the entire `transform()` signature
-on one line. CUDA and OpenCL runtime verification remains outstanding.
+Manual Resolve testing on macOS/Metal confirmed compilation and functional
+operation for v1.0.0. The new controls have passed CPU validation. Resolve
+compilation and functional testing of this revision remain open. In Resolve,
+check the two sliders and their defaults, then try a neutral ramp and a
+chromatic exposure ramp with opposing neighbouring tints at the smoothing
+extrema. CUDA and OpenCL runtime verification remains outstanding.
 
 ## Sources and licence
 
