@@ -8,4 +8,4 @@ If your browser displays the raw source, use **Save As** and keep the
 
 | DCTL | Description | Documentation | Download |
 | --- | --- | --- | --- |
-| Tint by Luminance | Adds a luminance-dependent tint across five tonal bands using Alberto Griggio’s ART algorithm. | [Installation, controls, and validation](docs/TintByLuminance.md) | [TintByLuminance.dctl](TintByLuminance.dctl?raw=true) |
+| Tint by Luminance | Adds a luminance-dependent tint across five tonal bands using Alberto Griggio’s ART algorithm, with neutral protection and adjustable tonal smoothing. | [Installation, controls, and validation](docs/TintByLuminance.md) | [TintByLuminance.dctl](TintByLuminance.dctl?raw=true) |

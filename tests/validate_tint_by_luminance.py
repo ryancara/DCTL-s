@@ -25,7 +25,7 @@ SPACES = (
     ("REC709_LINEAR", "Rec.709 / Linear", "Rec.709"),
 )
 BANDS = ("Blacks", "Shadows", "Midtones", "Highlights", "Whites")
-SLIDERS = [
+ART_SLIDERS = [
     slider
     for band in BANDS
     for slider in (
@@ -33,6 +33,12 @@ SLIDERS = [
         (f"{band.lower()}_strength", f"{band} Strength", 0, 0, 1, 0.01),
     )
 ] + [("pivot", "Pivot", 0, -4, 4, 0.05)]
+SLIDERS = ART_SLIDERS + [
+    ("protect_neutrals", "Protect Neutrals", 0, 0, 1, 0.01),
+    ("smoothing", "Smoothing", 1, 0.5, 2.5, 0.05),
+]
+BASELINE = "29faf6d7904624e967ab932fa6acb80d750154e8"
+ART_LUMA = np.array([0.2790177, 0.6753402, 0.0456377])
 FLOATS = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
 SOURCE_HASHES = {
     "tinteq.ctl": "1dbe831bf230459c2fc735743b6b427b8df76e93e42d5b4cef47a77af9767ea0",
@@ -148,9 +154,7 @@ def build_library(folder, name, source, *flags):
     return C.CDLL(str(lib))
 
 
-def dctl_runner(folder):
-    dctl = Path(__file__).resolve().parents[1] / "TintByLuminance.dctl"
-    source = dctl.read_text(encoding="utf-8")
+def dctl_runner(folder, name, source, expected_sliders):
     combo = re.search(
         r"^DEFINE_UI_PARAMS\(working_space, Colour Space, DCTLUI_COMBO_BOX, 0, "
         r"\{([^}]+)\}, \{([^}]+)\}\)$",
@@ -164,20 +168,21 @@ def dctl_runner(folder):
     sliders = re.findall(
         r"^DEFINE_UI_PARAMS\((\w+), ([^,]+), DCTLUI_SLIDER_FLOAT, (.+)\)$", source, re.M
     )
-    assert [(name, label, *map(float, values.split(","))) for name, label, values in sliders] == SLIDERS
+    assert [(param, label, *map(float, values.split(","))) for param, label, values in sliders] == expected_sliders
     source = source[:combo.start()] + f"enum {{ {combo[1]} }}; int working_space = 0;" + source[combo.end():]
-    controls = "\n    ".join(f"{slider[0]} = params[{i}];" for i, slider in enumerate(SLIDERS))
+    controls = "\n    ".join(f"{slider[0]} = params[{i}];" for i, slider in enumerate(expected_sliders))
     library = build_library(
-        folder, "dctl_cpu", DCTL_SHIM + source + DCTL_WRAPPER.replace("CONTROL_ASSIGNMENTS", controls)
+        folder, name, DCTL_SHIM + source + DCTL_WRAPPER.replace("CONTROL_ASSIGNMENTS", controls)
     )
     evaluate = library.evaluate
     evaluate.argtypes = (C.c_int, C.c_int, C.c_int, FLOATS, FLOATS, FLOATS)
     evaluate.restype = None
 
-    def run(rgb, params, space, operation=0):
+    def run(rgb, params, space, operation=0, *, protection=0.0, smoothing=1.0):
         rgb = np.ascontiguousarray(rgb, dtype=np.float32)
         out = np.empty_like(rgb)
-        evaluate(operation, space, len(rgb), rgb, params, out)
+        values = np.array([*params, protection, smoothing], dtype=np.float32)
+        evaluate(operation, space, len(rgb), rgb, values, out)
         return out
 
     return run
@@ -213,18 +218,21 @@ def ctl_runner(folder, prefix, scripts):
     return run
 
 
-def tint_reference(rgb, params):
+def tint_reference(rgb, params, *, protection=0.0, smoothing=1.0):
     """Independent double-precision model derived from tinteq and _artlib.
 
     Solve for the RGB delta directly from conservation of ART luminance.
     This avoids reproducing the forward and inverse Luv code paths.
     """
-    luma_row = np.array([0.2790177, 0.6753402, 0.0456377])
     rgb = rgb.astype(np.float64)
-    y = rgb @ luma_row
+    y = rgb @ ART_LUMA
     stops = np.clip(np.log2(np.clip(y * 2.0 ** float(params[-1]), 1e-5, 32)), -14, 4)
     centers = np.arange(-16, 8, 2)
-    weights = np.exp(-0.25 * (stops[:, None] - centers) ** 2)
+    distance_squared = (stops[:, None] - centers) ** 2
+    weights = np.exp(-0.25 * distance_squared)
+    if smoothing != 1.0:
+        adjusted = np.exp(-distance_squared / (4 * smoothing**2))
+        weights = adjusted / adjusted.sum(axis=1, keepdims=True) * weights.sum(axis=1, keepdims=True)
     # Fold the Gaussian weights by band and apply the fixed zero-stop sum.
     bands = np.column_stack((weights[:, :5].sum(1), weights[:, 5:8], weights[:, 8:].sum(1)))
     bands /= np.exp(-0.25 * centers**2).sum()
@@ -232,8 +240,14 @@ def tint_reference(rgb, params):
     angle = np.deg2rad(hue)
     red_delta = y * (bands @ (1.5 * strength * np.cos(angle)))
     blue_delta = -y * (bands @ (1.5 * strength * np.sin(angle)))
-    green_delta = -(luma_row[0] * red_delta + luma_row[2] * blue_delta) / luma_row[1]
-    return rgb + np.column_stack((red_delta, green_delta, blue_delta))
+    green_delta = -(ART_LUMA[0] * red_delta + ART_LUMA[2] * blue_delta) / ART_LUMA[1]
+    delta = np.column_stack((red_delta, green_delta, blue_delta))
+    if protection != 0.0:
+        magnitude = np.max(np.abs(rgb), axis=1)
+        chroma = np.divide(np.ptp(rgb, axis=1), magnitude, out=np.zeros_like(magnitude), where=magnitude != 0)
+        t = np.minimum(chroma / 0.2, 1.0)
+        delta *= ((1 - protection) + protection * (3 * t**2 - 2 * t**3))[:, None]
+    return rgb + delta
 
 
 D65 = (0.3127, 0.3290)
@@ -344,8 +358,9 @@ class Errors:
         if not np.all(error <= limit):
             ratio = error / limit
             index = np.unravel_index(np.argmax(ratio), error.shape)
+            expected_value = np.broadcast_to(expected, error.shape)[index]
             raise AssertionError(
-                f"{name} at {index}: actual {actual[index]}, expected {expected[index]}, "
+                f"{name} at {index}: actual {actual[index]}, expected {expected_value}, "
                 f"absolute error {error[index]}, limit {np.broadcast_to(limit, error.shape)[index]}"
             )
         self.maximum = max(self.maximum, error.max())
@@ -361,7 +376,7 @@ def scale(rgb):
     return np.max(np.abs(rgb), axis=1, keepdims=True)
 
 
-def validate(run, ctl):
+def validate(run, ctl, v1):
     chart = pixels()
     configs = settings()
     zero = configs[0]
@@ -394,8 +409,15 @@ def validate(run, ctl):
         identity_chart = np.vstack((native, chart))
         inactive = np.array([360, 0, 270, 0, 180, 0, 90, -0.0, 45, 0, 4], dtype=np.float32)
         for config in (zero, inactive):
-            got = run(identity_chart, config, space)
-            np.testing.assert_array_equal(got.view(np.uint32), identity_chart.view(np.uint32))
+            for protection in (0.0, 0.4, 1.0):
+                for smoothing in (0.5, 1.0, 1.45, 2.5):
+                    got = run(identity_chart, config, space, protection=protection, smoothing=smoothing)
+                    np.testing.assert_array_equal(got.view(np.uint32), identity_chart.view(np.uint32))
+        for config in configs:
+            actual = run(native, config, space)
+            baseline = v1(native, config, space)
+            np.testing.assert_array_equal(actual.view(np.uint32), baseline.view(np.uint32),
+                                          err_msg=f"{label} v1.0 defaults, settings {config}")
 
         forward, inverse, roundtrip, effect, equivalence = (Errors() for _ in range(5))
         rec = to_rec2020(native, space)
@@ -429,7 +451,7 @@ def validate(run, ctl):
             equivalence.check(f"{label}, settings {i}", to_rec2020(candidate, space),
                               common_expected[i], scale(chart), 1.5e-5, black_floor)
 
-        print(f"\n{label} (bit-exact identity passed)")
+        print(f"\n{label} (bit-exact v1.0 defaults and zero-strength identity passed)")
         forward.report("  To Rec.2020 vs independent reference")
         inverse.report("  From Rec.2020 vs independent reference")
         roundtrip.report("  Native round trip")
@@ -453,6 +475,107 @@ def validate(run, ctl):
         encode_edges.report("  Encode (code values)")
 
 
+def validate_protection(run, equal):
+    chroma = np.linspace(0, 0.4, 161)
+    patch = np.column_stack((np.ones_like(chroma), 1 - chroma, 1 - chroma / 2))
+    exposures = np.exp2([-20.0, -10.0, 0.0, 8.0])
+    patch = (exposures[:, None, None] * patch).reshape(-1, 3)
+    patch = np.vstack((patch, -patch)).astype(np.float32)
+    delta = tint_reference(patch, equal) - patch
+    delta_squared = np.sum(delta**2, axis=1)
+    errors, luma = Errors(), Errors()
+    masks = []
+    for protection in (0.0, 0.25, 0.5, 0.75, 1.0):
+        actual = run(patch, equal, 2, protection=protection)
+        expected = tint_reference(patch, equal, protection=protection)
+        errors.check(f"Neutral threshold at protection {protection}", actual, expected, scale(patch), 2e-6, 1e-10)
+        actual_delta = actual.astype(np.float64) - patch
+        luma.check("Protected luminance", (actual_delta @ ART_LUMA)[:, None], 0.0, scale(patch), 5e-7, 1e-10)
+
+        # Project the measured adjustment onto the unprotected direction.
+        # Positive/negative exposures share one mask despite distinct tonal weights.
+        keep = (np.sum(actual_delta * delta, axis=1) / delta_squared).reshape(-1, len(chroma))
+        np.testing.assert_allclose(keep, np.broadcast_to(keep[0], keep.shape), rtol=0, atol=2e-6)
+        assert np.all(np.diff(keep, axis=1) >= -2e-6), "Mask must rise monotonically with chroma"
+        masks.append(keep)
+    assert np.all(np.diff(masks, axis=0) <= 2e-6), "Tint must fall monotonically with protection"
+
+    # Above the cutoff, protection leaves vivid signed and HDR pixels alone.
+    saturated = np.array([[1, 0, 0], [0, 0.8, 0], [-0.6, -0.2, -0.7], [64, 160, -16]], dtype=np.float32)
+    np.testing.assert_array_equal(run(saturated, equal, 2, protection=1).view(np.uint32),
+                                  run(saturated, equal, 2).view(np.uint32))
+    errors.report("Protection chroma, exposure and hue (RGB)")
+    luma.report("Protection luminance residual")
+
+
+def validate_smoothing(run, tonal_settings, equal):
+    # Step through both clamp boundaries and every band at 0.01 stop.
+    patch = np.array([1.0, 0.6, 0.25])
+    sweep = np.exp2(np.linspace(-17, 7, 2401))[:, None] * (patch / (patch @ ART_LUMA))
+    sweep = sweep.astype(np.float32)
+    errors, response, steps, luma = (Errors() for _ in range(4))
+    for config in tonal_settings:
+        for pivot in (-4.0, 0.0, 4.0):
+            params = config.copy()
+            params[-1] = pivot
+            for smoothing in (0.5, 0.75, 1.0, 1.45, 2.0, 2.5):
+                actual = run(sweep, params, 2, smoothing=smoothing)
+                expected = tint_reference(sweep, params, smoothing=smoothing)
+                errors.check(f"Smoothing {smoothing}, pivot {pivot}", actual, expected, scale(sweep), 3e-6, 1e-10)
+                relative_error = (actual - expected) / scale(sweep)
+                steps.check("Adjacent normalized tint steps", np.diff(relative_error, axis=0),
+                            0.0, 1.0, 5e-6, 0.0)
+                residual = (actual.astype(np.float64) - sweep) @ ART_LUMA
+                luma.check("Smoothing luminance", residual[:, None], 0.0, scale(sweep), 5e-7, 1e-10)
+                if config is equal:
+                    # Equal bands make the combined Gaussian response observable
+                    # in the RGB delta, independent of how weights are shared.
+                    original = tint_reference(sweep, params)
+                    response.check("Equal bands retain combined weight", actual, original,
+                                   scale(sweep), 3e-6, 1e-10)
+    errors.report("Smoothing sweep vs reference (linear RGB)")
+    response.report("Equal bands vs original response (RGB)")
+    steps.report("Adjacent steps in scale-normalized error")
+    luma.report("Smoothing luminance residual")
+
+
+def validate_extensions(run):
+    isolated = np.zeros((5, 11), dtype=np.float32)
+    for band in range(5):
+        isolated[band, 2*band:2*band+2] = 45.0 + 45.0 * band, 0.8
+    opposite = np.array([90, 0.5, 0, 1, 180, 1, 270, 0.7, 90, 0.75, 0], dtype=np.float32)
+    equal = np.array([27, 0.65] * 5 + [0], dtype=np.float32)
+    tonal_settings = [*isolated, opposite, equal]
+    print("\nExtension checks")
+    validate_protection(run, equal)
+    validate_smoothing(run, tonal_settings, equal)
+
+    chart = pixels()
+    neutrals = np.vstack((chart[:259], -chart[:257]))
+    # Exercise partial protection on near-neutral values as well as the
+    # saturated, signed, black and HDR samples of the original chart.
+    extended = np.vstack((chart, chart[:257] * [1, 0.9, 0.95]))
+    for space, (_, label, _) in enumerate(SPACES):
+        errors = Errors()
+        native_neutrals = to_space(neutrals, space).astype(np.float32)
+        for smoothing in (0.5, 1.0, 2.5):
+            protected = run(native_neutrals, equal, space, protection=1.0, smoothing=smoothing)
+            np.testing.assert_array_equal(protected.view(np.uint32), native_neutrals.view(np.uint32),
+                                          err_msg=f"{label} full protection on neutrals")
+
+        native = to_space(extended, space).astype(np.float32)
+        rec = to_rec2020(native, space)
+        black_floor = 3e-9 if space == 3 else 1e-10
+        for config in tonal_settings:
+            for protection, smoothing in ((0.0, 0.5), (0.0, 2.5), (0.4, 1.0), (1.0, 1.0),
+                                          (0.55, 1.45), (1.0, 0.5), (1.0, 2.5)):
+                actual = run(native, config, space, protection=protection, smoothing=smoothing)
+                expected = tint_reference(rec, config, protection=protection, smoothing=smoothing)
+                errors.check(f"{label}, protection {protection}, smoothing {smoothing}",
+                             to_rec2020(actual, space), expected, scale(rec), 1.5e-5, black_floor)
+        errors.report(f"  {label} (linear Rec.2020 RGB)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ctl-prefix", type=Path, help="prefix for a static AMPAS CTL build")
@@ -460,11 +583,21 @@ def main():
     args = parser.parse_args()
     if bool(args.ctl_prefix) != bool(args.art_scripts):
         parser.error("--ctl-prefix and --art-scripts must be supplied together")
+    repo = Path(__file__).resolve().parents[1]
+    baseline = subprocess.run(
+        ["git", "show", f"{BASELINE}:TintByLuminance.dctl"], cwd=repo, capture_output=True, text=True,
+    )
+    if baseline.returncode:
+        parser.error(f"v1.0 source unavailable. Fetch baseline commit {BASELINE} in this Git checkout.")
     with tempfile.TemporaryDirectory(prefix="validate-tint-") as directory:
         folder = Path(directory)
         ctl = ctl_runner(folder, args.ctl_prefix.resolve(), args.art_scripts.resolve()) if args.ctl_prefix else None
         print("CPU float32 DCTL shim. Reference:", "original AMPAS CTL + analytical model" if ctl else "analytical model")
-        validate(dctl_runner(folder), ctl)
+        source = (repo / "TintByLuminance.dctl").read_text(encoding="utf-8")
+        run = dctl_runner(folder, "dctl_cpu", source, SLIDERS)
+        v1 = dctl_runner(folder, "dctl_v1", baseline.stdout, ART_SLIDERS)
+        validate(run, ctl, v1)
+        validate_extensions(run)
 
 
 if __name__ == "__main__":
